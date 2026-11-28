@@ -5,7 +5,10 @@ from PySide6.QtWidgets import (
     QGridLayout, QScrollArea, QSizePolicy, QDialog
 )
 
-from core.module_loader import discover_modules
+from core.module_loader import (
+    discover_modules, load_module, module_plan, dependency_closure
+)
+from core.module_registry import get_registry
 from core.settings_dialog import SettingsDialog
 from core.settings import get_settings
 from core.module_api import get_bus
@@ -82,7 +85,10 @@ class MainWindow(QMainWindow):
         self.bus = get_bus()
         self.i18n = get_i18n()
 
-        self.bus.register_service("MainWindow", "core.reload_modules", self._reload_modules, "Reloads all modules and rebuilds the UI")
+        self.bus.register_service(
+            "MainWindow", "core.reload_modules", self._reload_modules,
+            tr("services.reload_modules",
+               default="Reloads a specific module or reconciles module states"))
 
         if modules is None:
             self.modules = discover_modules("modules")
@@ -235,24 +241,133 @@ class MainWindow(QMainWindow):
             return
         self._reload_modules()
 
-    def _reload_modules(self):
-        self._widget_cache.clear()
-        for name in list(self.bus.list_modules()):
-            mod = self.bus.get_module(name)
-            if mod and hasattr(mod, "on_shutdown"):
-                try:
-                    mod.on_shutdown()
-                except Exception:
-                    pass
-            self.bus.unregister_module(name)
+    def _reload_modules(self, key=None, enabled=None):
+        if key:
+            self._reload_specific(key, enabled)
+        else:
+            self._reconcile_modules()
 
-        self.modules = discover_modules("modules")
-        for m in self.modules:
-            if m.name not in self.bus.list_modules():
-                self.bus.register_module(m)
+    def _reload_specific(self, key, enabled):
+        registry = get_registry()
+        specs, order, plan_enabled, blocked = module_plan("modules", registry)
+        if key not in specs:
+            raise KeyError(f"module '{key}' not found")
 
-        self._current_module = None
-        self._rebuild_ui()
+        if enabled is False:
+            for target in self._dependents(key, specs):
+                registry.set_enabled(target, False)
+                self._remove_module(target, shutdown=True)
+        else:
+            self._enable_module(key, specs, registry)
+
+        self._refresh_module_meta()
+        self._rebuild_menu()
+
+    def _reconcile_modules(self):
+        registry = get_registry()
+        specs, order, enabled, blocked = module_plan("modules", registry)
+
+        for module in list(self.modules):
+            key = getattr(module, "key", None)
+            if key is None or not enabled.get(key):
+                self._remove_module(key or module.name, shutdown=True)
+
+        loaded_keys = {
+            getattr(module, "key", None)
+            for module in self.modules
+        }
+        for key in order:
+            if key in loaded_keys:
+                continue
+            self._add_module(key, specs, loaded_keys)
+
+        self.modules = [
+            module for module in self.modules
+            if getattr(module, "key", None) in enabled
+        ]
+        self._refresh_module_meta()
+        self._rebuild_menu()
+
+    def _enable_module(self, key, specs, registry):
+        for dep_key in dependency_closure(key, specs):
+            registry.set_enabled(dep_key, True)
+
+        self._remove_module(key)
+
+        specs, order, enabled, blocked = module_plan("modules", registry)
+        target = set(dependency_closure(key, specs))
+        loaded_keys = {
+            getattr(module, "key", None)
+            for module in self.modules
+        }
+        for current in order:
+            if current in target and current not in loaded_keys:
+                self._add_module(current, specs, loaded_keys)
+
+    def _add_module(self, key, specs, loaded_keys):
+        spec = specs.get(key)
+        if spec is None:
+            return None
+        if any(dep_key not in loaded_keys for dep_key in spec.dependencies):
+            return None
+        try:
+            module = load_module(key, "modules")
+        except Exception as e:
+            print(f"[loader] {key}: {e}")
+            return None
+        self.modules.append(module)
+        if module.name not in self.bus.list_modules():
+            self.bus.register_module(module)
+        loaded_keys.add(key)
+        return module
+
+    def _remove_module(self, key, shutdown=False):
+        module = self._find_module(key)
+        if module is None:
+            return None
+        if self._current_module is module:
+            self._clear_module_host()
+            self._current_module = None
+            self.stack.setCurrentIndex(0)
+        self._widget_cache.pop(getattr(module, "key", None) or module.name, None)
+        if shutdown and hasattr(module, "on_shutdown"):
+            try:
+                module.on_shutdown()
+            except Exception:
+                pass
+        self.bus.unregister_module(module.name)
+        try:
+            self.modules.remove(module)
+        except ValueError:
+            pass
+        return module
+
+    def _find_module(self, key):
+        for module in self.modules:
+            if getattr(module, "key", None) == key or module.name == key:
+                return module
+        return None
+
+    def _dependents(self, key, specs):
+        result = [key]
+        index = 0
+        while index < len(result):
+            current = result[index]
+            index += 1
+            for other_key, spec in specs.items():
+                if current in spec.dependencies and other_key not in result:
+                    result.append(other_key)
+        return result
+
+    def _clear_module_host(self):
+        layout = self._module_host.layout()
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
 
     def _rebuild_ui(self):
         self._widget_cache.clear()
@@ -262,14 +377,7 @@ class MainWindow(QMainWindow):
         self.stack.removeWidget(old_menu)
         old_menu.deleteLater()
         self.stack.setCurrentIndex(0)
-
-        old_layout = self._module_host.layout()
-        if old_layout is not None:
-            while old_layout.count():
-                item = old_layout.takeAt(0)
-                w = item.widget()
-                if w:
-                    w.deleteLater()
+        self._clear_module_host()
 
     def _on_locale_changed(self, *_):
         self._refresh_module_meta()
@@ -312,8 +420,11 @@ class MainWindow(QMainWindow):
         self.stack.insertWidget(0, new_menu)
         self.stack.removeWidget(old_menu)
         old_menu.deleteLater()
-        if self._current_module is not None:
+        if self._current_module is not None and self._current_module in self.modules:
             self.stack.setCurrentIndex(1)
+        else:
+            self._current_module = None
+            self.stack.setCurrentIndex(0)
 
     def _open_module(self, module):
         key = getattr(module, "key", None) or module.name

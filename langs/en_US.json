@@ -42,5 +42,6 @@
   "bus.live_events": "Live bus events",
   "bus.clear": "CLEAR",
   "bus.refresh": "REFRESH",
-  "bus.close": "CLOSE"
+  "bus.close": "CLOSE",
+  "services.reload_modules": "Reloads a specific module or reconciles module states"
 }

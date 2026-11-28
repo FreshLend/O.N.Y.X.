@@ -16,6 +16,7 @@ from core.base_module import BaseModule
 from core.module_api import get_bus
 from core.utils import color
 from core.i18n import tr
+from core.version import satisfies
 
 DEFAULT_REPOS = [
     {"owner": "FreshLend", "repo": "SWARM-Store", "branch": "main"}
@@ -38,14 +39,9 @@ class ResizableWidget(QWidget):
 class DownloadWorker(QThread):
     finished = Signal(bool, str)
 
-    def __init__(self, files, target_dir, base_path, owner, repo, branch):
+    def __init__(self, packages):
         super().__init__()
-        self.files = files
-        self.target_dir = target_dir
-        self.base_path = base_path
-        self.owner = owner
-        self.repo = repo
-        self.branch = branch
+        self.packages = packages
         self.running = True
 
     def stop(self):
@@ -53,37 +49,44 @@ class DownloadWorker(QThread):
 
     def run(self):
         try:
-            base_dir_abs = os.path.abspath(self.target_dir)
-            
-            for file_info in self.files:
+            for package in self.packages:
                 if not self.running:
                     self.finished.emit(False, "Cancelled by user.")
                     return
-                    
-                rel_path = file_info['path'].replace(self.base_path, "").lstrip("/")
-                if not rel_path:
-                    continue
-                    
-                dst = os.path.abspath(os.path.join(self.target_dir, rel_path))
-                
-                if not dst.startswith(base_dir_abs + os.sep):
-                    continue
-                    
-                if file_info['type'] == 'tree':
-                    os.makedirs(dst, exist_ok=True)
-                elif file_info['type'] == 'blob':
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    raw_url = f"https://raw.githubusercontent.com/{self.owner}/{self.repo}/{self.branch}/{file_info['path']}"
-                    
-                    r = requests.get(raw_url, timeout=15, stream=True)
-                    r.raise_for_status()
-                    with open(dst, 'wb') as f:
-                        for chunk in r.iter_content(chunk_size=8192):
-                            if not self.running:
-                                break
-                            if chunk:
-                                f.write(chunk)
-                                
+
+                target_dir = package["target_dir"]
+                base_path = package["base_path"]
+                base_dir_abs = os.path.abspath(target_dir)
+
+                for file_info in package["files"]:
+                    if not self.running:
+                        self.finished.emit(False, "Cancelled by user.")
+                        return
+
+                    rel_path = file_info['path'].replace(base_path, "").lstrip("/")
+                    if not rel_path:
+                        continue
+
+                    dst = os.path.abspath(os.path.join(target_dir, rel_path))
+
+                    if not dst.startswith(base_dir_abs + os.sep):
+                        continue
+
+                    if file_info['type'] == 'tree':
+                        os.makedirs(dst, exist_ok=True)
+                    elif file_info['type'] == 'blob':
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        raw_url = f"https://raw.githubusercontent.com/{package['owner']}/{package['repo']}/{package['branch']}/{file_info['path']}"
+
+                        r = requests.get(raw_url, timeout=15, stream=True)
+                        r.raise_for_status()
+                        with open(dst, 'wb') as f:
+                            for chunk in r.iter_content(chunk_size=8192):
+                                if not self.running:
+                                    break
+                                if chunk:
+                                    f.write(chunk)
+
             if self.running:
                 self.finished.emit(True, "Installed successfully.")
         except Exception as e:
@@ -149,6 +152,7 @@ class FetchWorker(QThread):
                             "version": meta.get("version", "1.0.0"),
                             "author": meta.get("author", owner),
                             "description": meta.get("description", ""),
+                            "dependencies": meta.get("dependencies") or {},
                             "path": path,
                             "owner": owner,
                             "repo": repo,
@@ -242,11 +246,13 @@ class StoreModule(BaseModule):
         self.lbl_status = None
         self.fetch_worker = None
         self.dl_workers = []
+        self.action_buttons = []
         
         self.current_tab_type = "Module"
         self.current_cols = 3
         self.update_queue = []
         self.is_mass_updating = False
+        self.is_installing = False
 
     def on_load(self, api):
         self._load_repos()
@@ -509,6 +515,21 @@ class StoreModule(BaseModule):
                 w = item.widget()
                 if w:
                     w.deleteLater()
+        self.action_buttons = []
+
+    def _set_actions_enabled(self, enabled):
+        for btn, actionable in self.action_buttons:
+            try:
+                btn.setEnabled(enabled and actionable)
+            except RuntimeError:
+                pass
+
+    def _finish_install_state(self):
+        self.is_installing = False
+        self._filter()
+        if self.btn_update_all:
+            self.btn_update_all.setEnabled(
+                not self.is_mass_updating and self._has_updates())
 
     def _filter(self):
         text = self.search_input.text().strip().lower()
@@ -620,69 +641,161 @@ class StoreModule(BaseModule):
             btn.setStyleSheet(f"background-color: {color('bg4')}; color: {color('fg')};")
             btn.clicked.connect(lambda: self._install(item, btn))
 
+        actionable = (not is_installed) or (remote_v != local_v)
+        self.action_buttons.append((btn, actionable))
+        if self.is_installing:
+            btn.setEnabled(False)
+
         layout.addWidget(btn)
         return card
 
+    def _find_remote_module(self, key):
+        for item in self.remote_items:
+            if item["type"] == "Module" and item["folder_name"] == key:
+                return item
+        return None
+
+    def _local_metadata(self, key):
+        meta_file = Path("modules") / key / "metadata.json"
+        if not meta_file.exists():
+            return {}
+        try:
+            with open(meta_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _resolve_install_batch(self, item):
+        batch = []
+        queued = set()
+        visited = set()
+        root_key = item["folder_name"]
+
+        def collect(entry, constraint=None):
+            key = entry["folder_name"]
+            if key in visited:
+                return
+            visited.add(key)
+            local_version = self._get_local_version(entry)
+            needs_install = (
+                key == root_key
+                or local_version == "0.0.0"
+                or (constraint is not None and not satisfies(local_version, constraint))
+            )
+
+            for dep_key, dep_constraint in (entry.get("dependencies") or {}).items():
+                dep_item = self._find_remote_module(dep_key)
+                if dep_item is None:
+                    local_meta = self._local_metadata(dep_key)
+                    local_version = str(local_meta.get("version", "0.0.0"))
+                    if local_version == "0.0.0" or not satisfies(local_version, dep_constraint):
+                        raise ValueError(T(
+                            "msg_error_dependency_missing",
+                            module=entry["name"], dependency=dep_key))
+                    local_entry = {
+                        "type": "Module",
+                        "name": local_meta.get("name", dep_key),
+                        "folder_name": dep_key,
+                        "version": local_version,
+                        "dependencies": local_meta.get("dependencies") or {},
+                    }
+                    collect(local_entry, dep_constraint)
+                    continue
+                collect(dep_item, str(dep_constraint))
+
+            if needs_install and key not in queued:
+                queued.add(key)
+                batch.append(entry)
+
+        collect(item, None)
+        return batch
+
+    def _cancel_install_flow(self):
+        if self.is_mass_updating:
+            self.is_mass_updating = False
+            self.update_queue = []
+            self.btn_update_all.setEnabled(self._has_updates())
+            QMessageBox.warning(
+                None, T("msg_error_title"), T("msg_update_stopped"))
+
     def _install(self, item, btn):
+        self.is_installing = True
+        self._set_actions_enabled(False)
+        if self.btn_update_all:
+            self.btn_update_all.setEnabled(False)
         if btn:
             btn.setText(T("btn_downloading"))
             btn.setEnabled(False)
-        
-        api_url = f"https://api.github.com/repos/{item['owner']}/{item['repo']}/git/trees/{item['branch']}?recursive=1"
+
         try:
-            r = requests.get(api_url, timeout=10)
-            r.raise_for_status()
-            tree = r.json().get("tree", [])
+            batch = self._resolve_install_batch(item)
+            packages = []
+            for entry in batch:
+                api_url = f"https://api.github.com/repos/{entry['owner']}/{entry['repo']}/git/trees/{entry['branch']}?recursive=1"
+                r = requests.get(api_url, timeout=10)
+                r.raise_for_status()
+                tree = r.json().get("tree", [])
+                files = [node for node in tree if node['path'].startswith(entry['path'])]
+                target_dir = Path("modules" if entry["type"] == "Module" else "styles") / entry["folder_name"]
+                packages.append({
+                    "files": files,
+                    "target_dir": str(target_dir),
+                    "base_path": entry["path"],
+                    "owner": entry["owner"],
+                    "repo": entry["repo"],
+                    "branch": entry["branch"],
+                })
+
+            for package in packages:
+                target_dir = Path(package["target_dir"])
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
         except Exception as e:
-            if btn:
-                btn.setText(T("btn_error"))
-                btn.setEnabled(True)
-            QMessageBox.critical(self.widget, T("msg_error_title"), T("msg_error_tree", error=e))
-            if self.is_mass_updating:
-                self._process_update_queue()
+            self._finish_install_state()
+            QMessageBox.critical(None, T("msg_error_title"), T("msg_error_tree", error=e))
+            self._cancel_install_flow()
             return
 
-        files = [node for node in tree if node['path'].startswith(item['path'])]
-        target_dir = Path("modules" if item["type"] == "Module" else "styles") / item["folder_name"]
-        
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-
-        worker = DownloadWorker(
-            files, str(target_dir), item['path'], 
-            item['owner'], item['repo'], item['branch']
-        )
-        worker.finished.connect(lambda ok, msg: self._on_install_done(ok, msg, item, btn))
+        worker = DownloadWorker(packages)
+        worker.finished.connect(lambda ok, msg: self._on_install_done(ok, msg, item, btn, batch))
         self.dl_workers.append(worker)
         worker.start()
 
-    def _on_install_done(self, ok, msg, item, btn):
+    def _on_install_done(self, ok, msg, item, btn, batch):
         if ok:
-            if btn:
-                btn.setText(T("btn_installed"))
-                btn.setStyleSheet(f"background-color: {color('success')}; color: #000; font-weight: bold;")
-                btn.setEnabled(False)
-            
-            if not self.is_mass_updating:
-                try:
-                    get_bus().call("core.reload_modules")
-                    success_text = T("msg_success_auto")
-                except Exception as e:
-                    print(f"[Store] Auto-reload failed: {e}")
-                    success_text = T("msg_success_text")
+            self._finish_install_state()
 
-                QMessageBox.information(self.widget, T("msg_success_title"), success_text)
+            module_entries = [
+                entry for entry in batch if entry["type"] == "Module"
+            ]
+            for entry in module_entries:
+                try:
+                    get_bus().call(
+                        "core.reload_modules",
+                        key=entry["folder_name"],
+                        enabled=True,
+                    )
+                except Exception as e:
+                    print(f"[Store] Enable failed for {entry['folder_name']}: {e}")
+
+            if not self.is_mass_updating:
+                success_text = (
+                    T("msg_module_installed")
+                    if item["type"] == "Module"
+                    else T("msg_theme_installed")
+                )
+                QMessageBox.information(None, T("msg_success_title"), success_text)
             else:
+                batch_keys = {entry["folder_name"] for entry in batch}
+                self.update_queue = [
+                    queued for queued in self.update_queue
+                    if queued["folder_name"] not in batch_keys
+                ]
                 self._process_update_queue()
         else:
-            if btn:
-                btn.setText(T("btn_retry"))
-                btn.setEnabled(True)
-            QMessageBox.critical(self.widget, T("msg_error_title"), T("msg_error_install", error=msg))
-            if self.is_mass_updating:
-                self.is_mass_updating = False
-                self.btn_update_all.setEnabled(self._has_updates())
-                QMessageBox.warning(self.widget, T("msg_error_title"), "Update process stopped due to an error.")
+            self._finish_install_state()
+            QMessageBox.critical(None, T("msg_error_title"), T("msg_error_install", error=msg))
+            self._cancel_install_flow()
 
     def _update_all(self):
         if self.is_mass_updating:
@@ -708,15 +821,9 @@ class StoreModule(BaseModule):
         if not self.update_queue:
             self.is_mass_updating = False
             self.btn_update_all.setEnabled(self._has_updates())
-            
-            try:
-                get_bus().call("core.reload_modules")
-            except Exception:
-                pass
-                
-            QMessageBox.information(self.widget, T("btn_update_all"), T("msg_updates_done"))
+            QMessageBox.information(None, T("btn_update_all"), T("msg_updates_done"))
             return
-            
+
         item = self.update_queue.pop(0)
         self._install(item, None)
 
